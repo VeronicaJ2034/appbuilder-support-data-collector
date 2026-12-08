@@ -1,27 +1,51 @@
 package main
 
 import (
+	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 )
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
-// Codes returned by GetUploadAccess. The frontend turns them into localized messages.
+// uploadTimeout limits how long the upload of a support data zip may take.
+const uploadTimeout = time.Hour
+
 const (
-	ErrInvalidURL   = "invalid_url"
-	ErrUnreachable  = "unreachable"
-	ErrAccessDenied = "access_denied"
-	ErrInvalidToken = "invalid_token"
-	ErrReplaced     = "replaced"
+	uploadCompletionTimeout        = 30 * time.Second
+	uploadCompletionAttemptTimeout = 10 * time.Second
+	uploadCompletionAttempts       = 3
+)
+
+// Error codes returned to the frontend for upload access and upload failures.
+const (
+	ErrInvalidURL         = "invalid_url"
+	ErrUnreachable        = "unreachable"
+	ErrAccessDenied       = "access_denied"
+	ErrInvalidToken       = "invalid_token"
+	ErrReplaced           = "replaced"
+	ErrUploadTokenExpired = "upload_token_expired"
+	ErrUploadCancelled    = "upload_cancelled"
 )
 
 // UploadAccessError's message is a code the frontend can localize. Err is the detail, for logs only.
@@ -61,9 +85,11 @@ func (t *UploadToken) validate() error {
 
 // UploadService gets access to upload support data to the support system.
 type UploadService struct {
-	mu    sync.Mutex
-	token *UploadToken
-	gen   int
+	mu sync.Mutex
+	// token is kept here for the upload, so the credentials never reach the frontend.
+	token             *UploadToken
+	uploadCompleteURL string
+	gen               int
 }
 
 func isLoopback(u *url.URL) bool {
@@ -82,6 +108,7 @@ func (s *UploadService) GetUploadAccess(uploadURL string) error {
 	s.gen++
 	gen := s.gen
 	s.token = nil
+	s.uploadCompleteURL = ""
 	s.mu.Unlock()
 
 	u, err := url.Parse(strings.TrimSpace(uploadURL))
@@ -94,6 +121,7 @@ func (s *UploadService) GetUploadAccess(uploadURL string) error {
 		return accessError(ErrInvalidURL, fmt.Errorf("%q is not a valid upload location", uploadURL))
 	}
 	tokenURL := u.Scheme + "://" + u.Host + "/support-data/" + url.PathEscape(id) + "/token"
+	uploadCompleteURL := u.Scheme + "://" + u.Host + "/support-data/" + url.PathEscape(id) + "/upload"
 
 	req, err := http.NewRequest(http.MethodPost, tokenURL, nil)
 	if err != nil {
@@ -124,5 +152,329 @@ func (s *UploadService) GetUploadAccess(uploadURL string) error {
 		return accessError(ErrReplaced, errors.New("a newer upload access request replaced this one"))
 	}
 	s.token = &token
+	s.uploadCompleteURL = uploadCompleteURL
 	return nil
+}
+
+// UploadSupportData zips the selected project data in folder and uploads the zip
+// to the S3 location given by the token from GetUploadAccess.
+func (s *UploadService) UploadSupportData(ctx context.Context, folder string, items []string) error {
+	return s.uploadSupportData(ctx, folder, items, "")
+}
+
+// uploadSupportData does the work of UploadSupportData. endpoint overrides the S3 endpoint for tests.
+func (s *UploadService) uploadSupportData(ctx context.Context, folder string, items []string, endpoint string) error {
+	uploadCtx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
+	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	token := s.token
+	uploadCompleteURL := s.uploadCompleteURL
+	s.mu.Unlock()
+	if token == nil {
+		return errors.New("access to upload has not been granted")
+	}
+	if time.Now().After(token.Expiration) {
+		return uploadTokenExpiredError(errors.New("access to upload has expired; get access again"))
+	}
+
+	folder, err := filepath.Abs(folder)
+	if err != nil {
+		return fmt.Errorf("could not resolve project folder: %w", err)
+	}
+
+	projectName, files, err := findProjectFiles(uploadCtx, folder, items)
+	if err != nil {
+		return uploadContextError(uploadCtx, err)
+	}
+	if uploadCompleteURL == "" {
+		return errors.New("upload completion endpoint has not been set")
+	}
+	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
+		return err
+	}
+
+	zipFile, err := os.CreateTemp("", "support-data-*.zip")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(zipFile.Name())
+	defer zipFile.Close()
+
+	if err := writeSupportZip(uploadCtx, zipFile, folder, files); err != nil {
+		return uploadContextError(uploadCtx, err)
+	}
+	if _, err := zipFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	bucket, prefix, err := parseUploadLocation(token.URL)
+	if err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s-%s.zip", projectName, time.Now().UTC().Format("20060102-150405"))
+	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
+		return err
+	}
+	if err := uploadToS3(uploadCtx, token, endpoint, bucket, path.Join(prefix, name), zipFile); err != nil {
+		return err
+	}
+	completionCtx, cancelCompletion := context.WithTimeout(context.WithoutCancel(uploadCtx), uploadCompletionTimeout)
+	defer cancelCompletion()
+	if err := markUploadCompleteWithRetry(completionCtx, uploadCompleteURL); err != nil {
+		return fmt.Errorf("support data was uploaded to S3, but could not mark the request complete: %w", err)
+	}
+	return nil
+}
+
+func uploadContextError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if !errors.Is(err, context.Canceled) {
+			err = ctx.Err()
+		}
+		log.Printf("support data upload failed (%s): %v", ErrUploadCancelled, err)
+		return &UploadAccessError{Code: ErrUploadCancelled, Err: err}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func markUploadComplete(ctx context.Context, endpoint string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("could not create upload completion request: %w", err)
+	}
+	res, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("could not send upload completion request: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("upload completion returned %s", res.Status)
+	}
+	return nil
+}
+
+func markUploadCompleteWithRetry(ctx context.Context, endpoint string) error {
+	var lastErr error
+	for attempt := 0; attempt < uploadCompletionAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, uploadCompletionAttemptTimeout)
+		lastErr = markUploadComplete(attemptCtx, endpoint)
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == uploadCompletionAttempts-1 {
+			break
+		}
+
+		timer := time.NewTimer(time.Duration(attempt+1) * 250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return lastErr
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+// findProjectFiles returns selected files relative to the project folder. It errors if selected
+// project content is missing or contains no regular files.
+func findProjectFiles(ctx context.Context, folder string, items []string) (string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if len(items) == 0 {
+		return "", nil, errors.New("no project data selected for upload")
+	}
+	selected := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		switch item {
+		case "projectConfiguration", "projectContent":
+			selected[item] = struct{}{}
+		default:
+			return "", nil, fmt.Errorf("unknown project data selection %q", item)
+		}
+	}
+
+	project, err := (&ProjectService{}).GetProjectInfo(folder)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+
+	var files []string
+	if _, ok := selected["projectConfiguration"]; ok {
+		files = append(files, project.AppDefFileName)
+	}
+	_, contentSelected := selected["projectContent"]
+	hasContentFiles := false
+	if contentSelected {
+		if project.ContentFolderName == "" {
+			return "", nil, fmt.Errorf("project content folder %q not found in %s", project.Name+"_data", project.Folder)
+		}
+		contentFolder := filepath.Join(project.Folder, project.ContentFolderName)
+		err = filepath.WalkDir(contentFolder, func(fullPath string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("project content contains symbolic link %s", fullPath)
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(project.Folder, fullPath)
+			if err != nil {
+				return err
+			}
+			files = append(files, rel)
+			hasContentFiles = true
+			return nil
+		})
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if contentSelected && !hasContentFiles {
+		return "", nil, fmt.Errorf("project content folder %q contains no files", project.ContentFolderName)
+	}
+	return project.Name, files, nil
+}
+
+// writeSupportZip writes the files, given relative to folder, into a zip archive on w.
+func writeSupportZip(ctx context.Context, w io.Writer, folder string, files []string) error {
+	zw := zip.NewWriter(w)
+	for _, rel := range files {
+		if err := ctx.Err(); err != nil {
+			_ = zw.Close()
+			return err
+		}
+		if err := addZipFile(ctx, zw, filepath.Join(folder, filepath.FromSlash(rel)), rel); err != nil {
+			zw.Close()
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = zw.Close()
+		return err
+	}
+	return zw.Close()
+}
+
+func addZipFile(ctx context.Context, zw *zip.Writer, fullPath, name string) error {
+	src, err := os.Open(fullPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	header, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+	header.Name = filepath.ToSlash(name)
+	header.Method = zip.Deflate
+
+	dst, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, contextReader{ctx: ctx, reader: src})
+	return err
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+// parseUploadLocation splits an s3://bucket/folder URL into the bucket and the folder key prefix.
+func parseUploadLocation(raw string) (bucket, prefix string, err error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "s3" || u.Host == "" {
+		return "", "", fmt.Errorf("the support system sent an invalid upload location %q", raw)
+	}
+	return u.Host, strings.Trim(u.Path, "/"), nil
+}
+
+// uploadToS3 uploads body to bucket/key using the token's temporary credentials.
+// endpoint overrides the S3 endpoint and is empty except in tests.
+func uploadToS3(ctx context.Context, token *UploadToken, endpoint, bucket, key string, body io.Reader) error {
+	client := s3.New(s3.Options{
+		Region: token.Region,
+		Credentials: credentials.NewStaticCredentialsProvider(
+			token.AccessKeyID, token.SecretAccessKey, token.SessionToken),
+		UsePathStyle:               endpoint != "",
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		BaseEndpoint:               optionalString(endpoint),
+	})
+	uploader := manager.NewUploader(client)
+
+	_, err := uploader.Upload(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+		Body:   body,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return uploadContextError(ctx, err)
+		}
+		if isExpiredTokenError(err) {
+			return uploadTokenExpiredError(err)
+		}
+		return fmt.Errorf("could not upload the support data: %w", err)
+	}
+	return nil
+}
+
+func isExpiredTokenError(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case "ExpiredToken", "ExpiredTokenException":
+		return true
+	default:
+		return false
+	}
+}
+
+func uploadTokenExpiredError(err error) error {
+	log.Printf("support data upload failed (%s): %v", ErrUploadTokenExpired, err)
+	return &UploadAccessError{Code: ErrUploadTokenExpired, Err: err}
+}
+
+// optionalString returns nil for an empty string, so the SDK keeps its default value.
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return aws.String(s)
 }

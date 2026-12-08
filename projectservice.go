@@ -40,24 +40,27 @@ func (p *ProjectService) GetProjectInfo(folder string) (ProjectInfo, error) {
 		return ProjectInfo{}, err
 	}
 
-	appDefs, err := filepath.Glob(filepath.Join(folder, "*.appDef"))
+	entries, err := os.ReadDir(folder)
 	if err != nil {
 		return ProjectInfo{}, err
 	}
-	if len(appDefs) == 0 {
+	appDefFileName := ""
+	var appDefInfo fs.FileInfo
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(entry.Name()), ".appDef") {
+			appDefFileName = entry.Name()
+			appDefInfo, err = entry.Info()
+			if err != nil {
+				return ProjectInfo{}, err
+			}
+			break
+		}
+	}
+	if appDefFileName == "" {
 		return ProjectInfo{}, errors.New("no .appDef file found in " + folder)
 	}
 
-	appDefPath := appDefs[0]
-	appDefFileName := filepath.Base(appDefPath)
 	name := strings.TrimSuffix(appDefFileName, filepath.Ext(appDefFileName))
-	appDef, err := os.Stat(appDefPath)
-	if err != nil {
-		return ProjectInfo{}, err
-	}
-	if !appDef.Mode().IsRegular() {
-		return ProjectInfo{}, errors.New("project definition is not a file: " + appDefPath)
-	}
 
 	contentFolderName := ""
 	contentFolderPath := filepath.Join(folder, name+"_data")
@@ -91,7 +94,7 @@ func (p *ProjectService) GetProjectInfo(folder string) (ProjectInfo, error) {
 		AppDefFileName:    appDefFileName,
 		ContentFolderName: contentFolderName,
 		Folder:            folder,
-		LastModified:      appDef.ModTime().UnixMilli(),
+		LastModified:      appDefInfo.ModTime().UnixMilli(),
 		FolderSize:        size,
 	}, nil
 }
