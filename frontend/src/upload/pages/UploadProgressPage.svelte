@@ -45,6 +45,7 @@
   function displayedError(): string {
     if (uploadError === "upload_cancelled") return m.upload_cancelled();
     if (uploadError === "upload_token_expired") return m.upload_token_expired();
+    if (uploadError === "upload_in_progress") return m.upload_in_progress();
     return uploadError;
   }
 

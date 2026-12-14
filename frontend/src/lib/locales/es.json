@@ -77,6 +77,7 @@
   "access_invalid_token": "El sistema de soporte envió un acceso de carga no válido. Inténtelo de nuevo.",
   "upload_token_expired": "Tu acceso para cargar ha caducado. Vuelve a obtener acceso y luego reintenta la carga.",
   "upload_cancelled": "Carga cancelada.",
+  "upload_in_progress": "Otra carga todavía se está terminando. Espera un momento y vuelve a intentarlo.",
   "upload_location_aria": "Ubicación de carga",
   "uploading_support_data": "Cargando datos de soporte",
   "upload_wait": "Espere mientras se cargan los datos de su proyecto de aplicación",

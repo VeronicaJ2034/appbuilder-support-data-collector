@@ -532,6 +532,64 @@ func TestCancelUploadIgnoresOtherUploadID(t *testing.T) {
 	}
 }
 
+func TestUploadSupportDataRefusesConcurrentUpload(t *testing.T) {
+	putStarted := make(chan struct{})
+	releasePut := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPut {
+			close(putStarted)
+			<-releasePut
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	folder := writeProject(t, map[string]string{"Demo.appDef": "{}"})
+	service := &UploadService{
+		token: &UploadToken{
+			AccessKeyID:     "ASIAEXAMPLE",
+			SecretAccessKey: "secret",
+			SessionToken:    "session",
+			Expiration:      time.Now().Add(time.Hour),
+			Region:          "us-east-1",
+			URL:             "s3://bucket/folder",
+		},
+		uploadCompleteURL: server.URL + "/support-data/" + testRequestID + "/upload",
+	}
+	var progressMu sync.Mutex
+	var progress []UploadProgressEvent
+	service.reportProgress = func(event UploadProgressEvent) {
+		progressMu.Lock()
+		progress = append(progress, event)
+		progressMu.Unlock()
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- service.uploadSupportData(context.Background(), "first", folder, []string{"projectConfiguration"}, server.URL)
+	}()
+	<-putStarted
+
+	err := service.uploadSupportData(context.Background(), "second", folder, []string{"projectConfiguration"}, server.URL)
+	if code := errorCode(err); code != ErrUploadInProgress {
+		t.Errorf("second upload error code = %q, want %q (error: %v)", code, ErrUploadInProgress, err)
+	}
+	close(releasePut)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first upload failed: %v", err)
+	}
+	progressMu.Lock()
+	for _, event := range progress {
+		if event.UploadID != "first" {
+			t.Errorf("refused upload sent progress event %#v", event)
+		}
+	}
+	progressMu.Unlock()
+}
+
 func TestCancelUploadWithoutUploadDoesNothing(t *testing.T) {
 	(&UploadService{}).CancelUpload(testUploadID)
 }

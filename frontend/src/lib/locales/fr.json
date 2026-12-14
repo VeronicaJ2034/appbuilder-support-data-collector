@@ -77,6 +77,7 @@
   "access_invalid_token": "Le système d'assistance a envoyé un accès de téléversement non valide. Veuillez réessayer.",
   "upload_token_expired": "Votre accès au téléversement a expiré. Obtenez un nouvel accès, puis réessayez le téléversement.",
   "upload_cancelled": "Téléversement annulé.",
+  "upload_in_progress": "Un autre téléversement est encore en cours. Patientez un instant, puis réessayez.",
   "upload_location_aria": "Destination de l'envoi",
   "uploading_support_data": "Envoi des données d'assistance",
   "upload_wait": "Veuillez patienter pendant l'envoi des données de votre projet d'application",

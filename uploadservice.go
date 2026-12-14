@@ -46,6 +46,7 @@ const (
 	ErrReplaced           = "replaced"
 	ErrUploadTokenExpired = "upload_token_expired"
 	ErrUploadCancelled    = "upload_cancelled"
+	ErrUploadInProgress   = "upload_in_progress"
 )
 
 const (
@@ -108,7 +109,6 @@ type UploadService struct {
 	// cancelUpload cancels the running upload; it is nil when no upload is running.
 	cancelUpload   context.CancelFunc
 	activeUploadID string
-	uploadGen      int
 }
 
 func (s *UploadService) sendProgress(event UploadProgressEvent) {
@@ -203,18 +203,22 @@ func (s *UploadService) CancelUpload(uploadID string) {
 func (s *UploadService) uploadSupportData(ctx context.Context, uploadID, folder string, items []string, endpoint string) error {
 	uploadCtx, cancel := context.WithTimeout(ctx, uploadTimeout)
 	defer cancel()
+	// Only one upload runs at a time, so a cancelled upload that is still finishing
+	// cannot mix its progress or its zip with a new one.
 	s.mu.Lock()
-	s.uploadGen++
-	gen := s.uploadGen
+	if s.cancelUpload != nil {
+		running := s.activeUploadID
+		s.mu.Unlock()
+		log.Printf("support data upload failed (%s): upload %q is still running", ErrUploadInProgress, running)
+		return &UploadAccessError{Code: ErrUploadInProgress, Err: errors.New("another upload is still running")}
+	}
 	s.cancelUpload = cancel
 	s.activeUploadID = uploadID
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		if s.uploadGen == gen {
-			s.cancelUpload = nil
-			s.activeUploadID = ""
-		}
+		s.cancelUpload = nil
+		s.activeUploadID = ""
 		s.mu.Unlock()
 	}()
 	sendProgress := func(event UploadProgressEvent) {
