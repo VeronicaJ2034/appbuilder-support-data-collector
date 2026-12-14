@@ -9,6 +9,7 @@
   type UploadPhase = "compressing" | "uploading" | "complete" | "error" | "cancelled";
 
   interface UploadProgressEvent {
+    uploadId: string;
     phase: "compressing" | "uploading";
     fileName?: string;
   }
@@ -20,6 +21,8 @@
   let fileNames = $state<string[]>([]);
   let uploadError = $state("");
   let cancellationRequested = $state(false);
+  // Identifies this page's upload, so events from an earlier upload that is still finishing are ignored.
+  let uploadId = "";
   let progressLog: HTMLTextAreaElement | undefined;
 
   function isUploadProgressEvent(data: unknown): data is UploadProgressEvent {
@@ -28,6 +31,8 @@
     }
 
     return (
+      "uploadId" in data &&
+      typeof data.uploadId === "string" &&
       (data.phase === "compressing" || data.phase === "uploading") &&
       (!("fileName" in data) || typeof data.fileName === "string")
     );
@@ -64,11 +69,13 @@
     fileNames = [];
     uploadError = "";
     cancellationRequested = false;
+    uploadId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     try {
       // Cancel goes through CancelUpload rather than the promise, so this always gets Go's
       // real outcome: an upload cancelled too late to stop still reports that it completed.
       await UploadService.UploadSupportData(
+        uploadId,
         project.folder,
         selectedItems.map((item) => item.id),
       );
@@ -104,13 +111,13 @@
     if (!running) return true;
 
     cancellationRequested = true;
-    void UploadService.CancelUpload();
+    void UploadService.CancelUpload(uploadId);
     return false;
   }
 
   onMount(() => {
     const unsubscribe = Events.On(progressEventName, ({ data }) => {
-      if (!isUploadProgressEvent(data) || !running) return;
+      if (!isUploadProgressEvent(data) || data.uploadId !== uploadId || !running) return;
 
       if (data.phase === "uploading") {
         phase = "uploading";
@@ -123,7 +130,7 @@
 
     return () => {
       unsubscribe();
-      if (running) void UploadService.CancelUpload();
+      if (running) void UploadService.CancelUpload(uploadId);
     };
   });
 

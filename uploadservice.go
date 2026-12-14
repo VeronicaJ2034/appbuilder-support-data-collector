@@ -55,6 +55,9 @@ const (
 )
 
 type UploadProgressEvent struct {
+	// UploadID is the ID the frontend gave UploadSupportData, so it can ignore events
+	// from an earlier upload that is still finishing.
+	UploadID string `json:"uploadId"`
 	Phase    string `json:"phase"`
 	FileName string `json:"fileName,omitempty"`
 }
@@ -103,8 +106,9 @@ type UploadService struct {
 	gen               int
 	reportProgress    func(UploadProgressEvent)
 	// cancelUpload cancels the running upload; it is nil when no upload is running.
-	cancelUpload context.CancelFunc
-	uploadGen    int
+	cancelUpload   context.CancelFunc
+	activeUploadID string
+	uploadGen      int
 }
 
 func (s *UploadService) sendProgress(event UploadProgressEvent) {
@@ -178,37 +182,45 @@ func (s *UploadService) GetUploadAccess(uploadURL string) error {
 }
 
 // UploadSupportData zips the selected project data in folder and uploads the zip
-// to the S3 location given by the token from GetUploadAccess.
-func (s *UploadService) UploadSupportData(ctx context.Context, folder string, items []string) error {
-	return s.uploadSupportData(ctx, folder, items, "")
+// to the S3 location given by the token from GetUploadAccess. uploadID identifies this
+// upload in its progress events and to CancelUpload.
+func (s *UploadService) UploadSupportData(ctx context.Context, uploadID, folder string, items []string) error {
+	return s.uploadSupportData(ctx, uploadID, folder, items, "")
 }
 
-// CancelUpload asks the running upload to stop. UploadSupportData still returns what actually
-// happened: once the zip has reached S3 the upload completes, so the frontend must wait for it.
-func (s *UploadService) CancelUpload() {
+// CancelUpload asks the upload with uploadID to stop, if it is the one running.
+// UploadSupportData still returns what actually happened: once the zip has reached S3
+// the upload completes, so the frontend must wait for it.
+func (s *UploadService) CancelUpload(uploadID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cancelUpload != nil {
+	if s.cancelUpload != nil && s.activeUploadID == uploadID {
 		s.cancelUpload()
 	}
 }
 
 // uploadSupportData does the work of UploadSupportData. endpoint overrides the S3 endpoint for tests.
-func (s *UploadService) uploadSupportData(ctx context.Context, folder string, items []string, endpoint string) error {
+func (s *UploadService) uploadSupportData(ctx context.Context, uploadID, folder string, items []string, endpoint string) error {
 	uploadCtx, cancel := context.WithTimeout(ctx, uploadTimeout)
 	defer cancel()
 	s.mu.Lock()
 	s.uploadGen++
 	gen := s.uploadGen
 	s.cancelUpload = cancel
+	s.activeUploadID = uploadID
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		if s.uploadGen == gen {
 			s.cancelUpload = nil
+			s.activeUploadID = ""
 		}
 		s.mu.Unlock()
 	}()
+	sendProgress := func(event UploadProgressEvent) {
+		event.UploadID = uploadID
+		s.sendProgress(event)
+	}
 	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
 		return err
 	}
@@ -247,9 +259,9 @@ func (s *UploadService) uploadSupportData(ctx context.Context, folder string, it
 	defer os.Remove(zipFile.Name())
 	defer zipFile.Close()
 
-	s.sendProgress(UploadProgressEvent{Phase: uploadPhaseCompressing})
+	sendProgress(UploadProgressEvent{Phase: uploadPhaseCompressing})
 	if err := writeSupportZip(uploadCtx, zipFile, folder, files, func(fileName string) {
-		s.sendProgress(UploadProgressEvent{
+		sendProgress(UploadProgressEvent{
 			Phase:    uploadPhaseCompressing,
 			FileName: fileName,
 		})
@@ -268,7 +280,7 @@ func (s *UploadService) uploadSupportData(ctx context.Context, folder string, it
 	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
 		return err
 	}
-	s.sendProgress(UploadProgressEvent{Phase: uploadPhaseUploading})
+	sendProgress(UploadProgressEvent{Phase: uploadPhaseUploading})
 	if err := uploadToS3(uploadCtx, token, endpoint, bucket, path.Join(prefix, name), zipFile); err != nil {
 		return err
 	}
