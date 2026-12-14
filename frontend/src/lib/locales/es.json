@@ -68,6 +68,7 @@
   "access_status": "Estado del acceso",
   "upload_data_selected_title": "Datos seleccionados para cargar",
   "upload_data_empty": "No hay datos del proyecto seleccionados. No se prepararán archivos del proyecto para cargar.",
+  "upload_project_unavailable": "La información del proyecto no está disponible.",
   "upload_data_back_hint": "Vuelva atrás para cambiar su selección antes de solicitar acceso a la carga.",
   "access_granted": "Acceso concedido.",
   "access_not_granted": "Aún no se ha concedido el acceso. Use Obtener acceso para continuar.",

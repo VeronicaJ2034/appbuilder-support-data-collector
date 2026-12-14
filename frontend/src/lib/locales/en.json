@@ -68,6 +68,7 @@
   "access_status": "Access Status",
   "upload_data_selected_title": "Data selected for upload",
   "upload_data_empty": "No project data is selected. No project files will be prepared for upload.",
+  "upload_project_unavailable": "Project information is not available.",
   "upload_data_back_hint": "Go back to change your selection before requesting upload access.",
   "access_granted": "Access granted.",
   "access_not_granted": "Access has not been granted yet. Use Get Access to continue.",

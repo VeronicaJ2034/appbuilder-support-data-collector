@@ -68,6 +68,7 @@
   "access_status": "État de l'accès",
   "upload_data_selected_title": "Données sélectionnées pour l'envoi",
   "upload_data_empty": "Aucune donnée de projet n'est sélectionnée. Aucun fichier du projet ne sera préparé pour l'envoi.",
+  "upload_project_unavailable": "Les informations sur le projet ne sont pas disponibles.",
   "upload_data_back_hint": "Revenez en arrière pour modifier votre sélection avant de demander l'accès à l'envoi.",
   "access_granted": "Accès accordé.",
   "access_not_granted": "L'accès n'a pas encore été accordé. Utilisez « Obtenir l'accès » pour continuer.",

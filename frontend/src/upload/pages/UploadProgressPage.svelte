@@ -55,7 +55,7 @@
   async function startUpload(): Promise<void> {
     const project = upload.project;
     if (!project) {
-      uploadError = "Project information is not available.";
+      uploadError = m.upload_project_unavailable();
       phase = "error";
       running = false;
       return;
