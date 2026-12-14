@@ -85,6 +85,5 @@
   "upload_compressing": "Comprimiendo los archivos seleccionados...",
   "upload_sending": "Cargando el archivo ZIP...",
   "upload_progress": "Progreso de la carga",
-  "upload_progress_aria": "Registro del progreso de carga",
-  "preparing_project": "Preparando {name}..."
+  "upload_progress_aria": "Registro del progreso de carga"
 }

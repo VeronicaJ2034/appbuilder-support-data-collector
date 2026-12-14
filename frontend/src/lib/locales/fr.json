@@ -85,6 +85,5 @@
   "upload_compressing": "Compression des fichiers sélectionnés...",
   "upload_sending": "Envoi de l'archive ZIP...",
   "upload_progress": "Progression de l'envoi",
-  "upload_progress_aria": "Journal de progression de l'envoi",
-  "preparing_project": "Préparation de {name}..."
+  "upload_progress_aria": "Journal de progression de l'envoi"
 }

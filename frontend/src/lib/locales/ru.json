@@ -85,6 +85,5 @@
   "upload_compressing": "Сжатие выбранных файлов...",
   "upload_sending": "Отправка ZIP-архива...",
   "upload_progress": "Ход отправки",
-  "upload_progress_aria": "Журнал хода отправки",
-  "preparing_project": "Подготовка {name}..."
+  "upload_progress_aria": "Журнал хода отправки"
 }

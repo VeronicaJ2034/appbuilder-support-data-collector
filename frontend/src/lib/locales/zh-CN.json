@@ -85,6 +85,5 @@
   "upload_compressing": "正在压缩所选文件...",
   "upload_sending": "正在上传 ZIP 压缩包...",
   "upload_progress": "上传进度",
-  "upload_progress_aria": "上传进度日志",
-  "preparing_project": "正在准备 {name}..."
+  "upload_progress_aria": "上传进度日志"
 }
