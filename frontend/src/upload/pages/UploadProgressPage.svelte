@@ -19,8 +19,7 @@
   let running = $state(true);
   let fileNames = $state<string[]>([]);
   let uploadError = $state("");
-  let activeRequest: ReturnType<typeof UploadService.UploadSupportData> | undefined;
-  let cancellationRequested = false;
+  let cancellationRequested = $state(false);
   let progressLog: HTMLTextAreaElement | undefined;
 
   function isUploadProgressEvent(data: unknown): data is UploadProgressEvent {
@@ -66,19 +65,17 @@
     uploadError = "";
     cancellationRequested = false;
 
-    let request: ReturnType<typeof UploadService.UploadSupportData> | undefined;
     try {
-      request = UploadService.UploadSupportData(
+      // Cancel goes through CancelUpload rather than the promise, so this always gets Go's
+      // real outcome: an upload cancelled too late to stop still reports that it completed.
+      await UploadService.UploadSupportData(
         project.folder,
         selectedItems.map((item) => item.id),
       );
-      activeRequest = request;
-      await request;
-      phase = cancellationRequested ? "cancelled" : "complete";
-      if (cancellationRequested) uploadError = "upload_cancelled";
+      phase = "complete";
     } catch (error) {
       const message = errorMessage(error);
-      if (cancellationRequested || message === "upload_cancelled") {
+      if (message === "upload_cancelled") {
         phase = "cancelled";
         uploadError = "upload_cancelled";
       } else {
@@ -87,7 +84,6 @@
         if (message === "upload_token_expired") upload.accessGrantedFor = "";
       }
     } finally {
-      if (activeRequest === request) activeRequest = undefined;
       running = false;
     }
   }
@@ -101,22 +97,20 @@
   }
 
   export function canCancel(): boolean {
-    return phase !== "complete";
+    return phase !== "complete" && !cancellationRequested;
   }
 
   export function onCancel(): boolean {
     if (!running) return true;
 
     cancellationRequested = true;
-    phase = "cancelled";
-    uploadError = "upload_cancelled";
-    activeRequest?.cancel();
+    void UploadService.CancelUpload();
     return false;
   }
 
   onMount(() => {
     const unsubscribe = Events.On(progressEventName, ({ data }) => {
-      if (!isUploadProgressEvent(data) || !running || cancellationRequested) return;
+      if (!isUploadProgressEvent(data) || !running) return;
 
       if (data.phase === "uploading") {
         phase = "uploading";
@@ -129,7 +123,7 @@
 
     return () => {
       unsubscribe();
-      activeRequest?.cancel();
+      if (running) void UploadService.CancelUpload();
     };
   });
 

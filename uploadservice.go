@@ -102,6 +102,9 @@ type UploadService struct {
 	uploadCompleteURL string
 	gen               int
 	reportProgress    func(UploadProgressEvent)
+	// cancelUpload cancels the running upload; it is nil when no upload is running.
+	cancelUpload context.CancelFunc
+	uploadGen    int
 }
 
 func (s *UploadService) sendProgress(event UploadProgressEvent) {
@@ -180,10 +183,32 @@ func (s *UploadService) UploadSupportData(ctx context.Context, folder string, it
 	return s.uploadSupportData(ctx, folder, items, "")
 }
 
+// CancelUpload asks the running upload to stop. UploadSupportData still returns what actually
+// happened: once the zip has reached S3 the upload completes, so the frontend must wait for it.
+func (s *UploadService) CancelUpload() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancelUpload != nil {
+		s.cancelUpload()
+	}
+}
+
 // uploadSupportData does the work of UploadSupportData. endpoint overrides the S3 endpoint for tests.
 func (s *UploadService) uploadSupportData(ctx context.Context, folder string, items []string, endpoint string) error {
 	uploadCtx, cancel := context.WithTimeout(ctx, uploadTimeout)
 	defer cancel()
+	s.mu.Lock()
+	s.uploadGen++
+	gen := s.uploadGen
+	s.cancelUpload = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.uploadGen == gen {
+			s.cancelUpload = nil
+		}
+		s.mu.Unlock()
+	}()
 	if err := uploadContextError(uploadCtx, uploadCtx.Err()); err != nil {
 		return err
 	}

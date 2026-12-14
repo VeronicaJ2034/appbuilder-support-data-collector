@@ -431,6 +431,83 @@ func TestUploadSupportDataRetriesCompletionAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestCancelUploadStopsCompression(t *testing.T) {
+	fake := &fakeS3{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	folder := writeProject(t, map[string]string{
+		"Demo.appDef":              "{}",
+		"Demo_data/books/GEN.usfm": "book content",
+	})
+	service := &UploadService{
+		token: &UploadToken{
+			AccessKeyID:     "ASIAEXAMPLE",
+			SecretAccessKey: "secret",
+			SessionToken:    "session",
+			Expiration:      time.Now().Add(time.Hour),
+			Region:          "us-east-1",
+			URL:             "s3://bucket/folder",
+		},
+		uploadCompleteURL: server.URL + "/support-data/" + testRequestID + "/upload",
+	}
+	service.reportProgress = func(event UploadProgressEvent) {
+		if event.FileName != "" {
+			service.CancelUpload()
+		}
+	}
+
+	err := service.uploadSupportData(context.Background(), folder, []string{"projectConfiguration", "projectContent"}, server.URL)
+	if code := errorCode(err); code != ErrUploadCancelled {
+		t.Fatalf("error code = %q, want %q (error: %v)", code, ErrUploadCancelled, err)
+	}
+	if len(fake.methods) != 0 {
+		t.Errorf("expected no S3 or completion requests, got %v", fake.methods)
+	}
+}
+
+// A cancel that arrives after the zip reached S3 cannot stop the upload, so the
+// upload must report that it completed rather than that it was cancelled.
+func TestCancelUploadDuringCompletionReportsSuccess(t *testing.T) {
+	var service *UploadService
+	completed := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost {
+			service.CancelUpload()
+			completed = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	folder := writeProject(t, map[string]string{"Demo.appDef": "{}"})
+	service = &UploadService{
+		token: &UploadToken{
+			AccessKeyID:     "ASIAEXAMPLE",
+			SecretAccessKey: "secret",
+			SessionToken:    "session",
+			Expiration:      time.Now().Add(time.Hour),
+			Region:          "us-east-1",
+			URL:             "s3://bucket/folder",
+		},
+		uploadCompleteURL: server.URL + "/support-data/" + testRequestID + "/upload",
+	}
+
+	if err := service.uploadSupportData(context.Background(), folder, []string{"projectConfiguration"}, server.URL); err != nil {
+		t.Fatalf("upload cancelled during completion returned %v, want success", err)
+	}
+	if !completed {
+		t.Error("expected the completion request to be sent")
+	}
+}
+
+func TestCancelUploadWithoutUploadDoesNothing(t *testing.T) {
+	(&UploadService{}).CancelUpload()
+}
+
 func TestUploadSupportDataRequiresProjectContent(t *testing.T) {
 	for _, test := range []struct {
 		name               string
