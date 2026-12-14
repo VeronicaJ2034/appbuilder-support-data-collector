@@ -148,7 +148,7 @@ func TestUploadSupportDataCancellationDuringCompression(t *testing.T) {
 	}
 	service.reportProgress = func(event UploadProgressEvent) {
 		progress = append(progress, event)
-		if event.FileName != "" {
+		if len(event.FileNames) > 0 {
 			cancel()
 		}
 	}
@@ -160,7 +160,7 @@ func TestUploadSupportDataCancellationDuringCompression(t *testing.T) {
 	if len(fake.methods) != 0 {
 		t.Errorf("expected no S3 or completion requests, got %v", fake.methods)
 	}
-	if len(progress) < 2 || progress[0].Phase != uploadPhaseCompressing || progress[1].FileName == "" {
+	if len(progress) < 2 || progress[0].Phase != uploadPhaseCompressing || len(progress[1].FileNames) == 0 {
 		t.Errorf("expected compression and filename progress before cancellation, got %#v", progress)
 	}
 	for _, event := range progress {
@@ -288,15 +288,26 @@ func TestUploadSupportDataZipsAndUploads(t *testing.T) {
 	if fake.methods[1] != http.MethodPost || fake.paths[1] != "/support-data/"+testRequestID+"/upload" {
 		t.Errorf("unexpected completion request: %s %q", fake.methods[1], fake.paths[1])
 	}
-	wantProgress := []UploadProgressEvent{
-		{UploadID: testUploadID, Phase: uploadPhaseCompressing},
-		{UploadID: testUploadID, Phase: uploadPhaseCompressing, FileName: "Demo.appDef"},
-		{UploadID: testUploadID, Phase: uploadPhaseCompressing, FileName: "Demo_data/books/GEN.usfm"},
-		{UploadID: testUploadID, Phase: uploadPhaseCompressing, FileName: "Demo_data/images/nested/cover.png"},
-		{UploadID: testUploadID, Phase: uploadPhaseUploading},
+	// File names arrive in batches whose sizes depend on timing, so compare the phases
+	// and the names in order rather than the exact events.
+	var phases []string
+	var progressFiles []string
+	for _, event := range progress {
+		if event.UploadID != testUploadID {
+			t.Errorf("progress event has upload ID %q, want %q", event.UploadID, testUploadID)
+		}
+		if len(phases) == 0 || phases[len(phases)-1] != event.Phase {
+			phases = append(phases, event.Phase)
+		}
+		progressFiles = append(progressFiles, event.FileNames...)
 	}
-	if !reflect.DeepEqual(progress, wantProgress) {
-		t.Errorf("progress events = %#v, want %#v", progress, wantProgress)
+	wantPhases := []string{uploadPhaseCompressing, uploadPhaseUploading}
+	if !reflect.DeepEqual(phases, wantPhases) {
+		t.Errorf("progress phases = %v, want %v", phases, wantPhases)
+	}
+	wantFiles := []string{"Demo.appDef", "Demo_data/books/GEN.usfm", "Demo_data/images/nested/cover.png"}
+	if !reflect.DeepEqual(progressFiles, wantFiles) {
+		t.Errorf("progress file names = %v, want %v", progressFiles, wantFiles)
 	}
 	if !strings.HasPrefix(fake.paths[0], "/bucket/folder/Demo-") || !strings.HasSuffix(fake.paths[0], ".zip") {
 		t.Errorf("unexpected upload key %q", fake.paths[0])
@@ -454,7 +465,7 @@ func TestCancelUploadStopsCompression(t *testing.T) {
 		uploadCompleteURL: server.URL + "/support-data/" + testRequestID + "/upload",
 	}
 	service.reportProgress = func(event UploadProgressEvent) {
-		if event.FileName != "" {
+		if len(event.FileNames) > 0 {
 			service.CancelUpload(testUploadID)
 		}
 	}
@@ -588,6 +599,23 @@ func TestUploadSupportDataRefusesConcurrentUpload(t *testing.T) {
 		}
 	}
 	progressMu.Unlock()
+}
+
+func TestProgressBatcherSendsBatches(t *testing.T) {
+	var batches [][]string
+	b := progressBatcher{interval: time.Hour, send: func(names []string) {
+		batches = append(batches, names)
+	}}
+	b.add("a")
+	b.add("b")
+	b.add("c")
+	b.flush()
+	b.flush()
+
+	want := [][]string{{"a"}, {"b", "c"}}
+	if !reflect.DeepEqual(batches, want) {
+		t.Errorf("batches = %v, want %v", batches, want)
+	}
 }
 
 func TestCancelUploadWithoutUploadDoesNothing(t *testing.T) {

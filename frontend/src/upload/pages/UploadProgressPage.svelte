@@ -11,14 +11,16 @@
   interface UploadProgressEvent {
     uploadId: string;
     phase: "compressing" | "uploading";
-    fileName?: string;
+    fileNames?: string[];
   }
 
   const progressEventName = "upload:progress";
 
   let phase = $state<UploadPhase>("compressing");
   let running = $state(true);
-  let fileNames = $state<string[]>([]);
+  // The file names compressed so far, one per line. Go sends them in batches, and appending
+  // each batch keeps the work linear in the number of files.
+  let progressText = $state("");
   let uploadError = $state("");
   let cancellationRequested = $state(false);
   // Identifies this page's upload, so events from an earlier upload that is still finishing are ignored.
@@ -34,7 +36,8 @@
       "uploadId" in data &&
       typeof data.uploadId === "string" &&
       (data.phase === "compressing" || data.phase === "uploading") &&
-      (!("fileName" in data) || typeof data.fileName === "string")
+      (!("fileNames" in data) ||
+        (Array.isArray(data.fileNames) && data.fileNames.every((name) => typeof name === "string")))
     );
   }
 
@@ -67,7 +70,7 @@
     }
 
     phase = "compressing";
-    fileNames = [];
+    progressText = "";
     uploadError = "";
     cancellationRequested = false;
     uploadId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -122,8 +125,8 @@
 
       if (data.phase === "uploading") {
         phase = "uploading";
-      } else if (data.fileName) {
-        fileNames = [...fileNames, data.fileName];
+      } else if (data.fileNames?.length) {
+        progressText += (progressText ? "\n" : "") + data.fileNames.join("\n");
       }
     });
 
@@ -136,7 +139,7 @@
   });
 
   $effect(() => {
-    fileNames.length;
+    progressText;
     if (progressLog) progressLog.scrollTop = progressLog.scrollHeight;
   });
 </script>
@@ -158,7 +161,7 @@
     class="dy-textarea h-48 w-full resize-none font-mono text-sm leading-6"
     readonly
     aria-label={m.upload_progress_aria()}
-  >{fileNames.join("\n")}</textarea>
+  >{progressText}</textarea>
 </section>
 
 {#if phase === "complete"}

@@ -55,12 +55,16 @@ const (
 	uploadPhaseUploading    = "uploading"
 )
 
+// uploadProgressInterval is the least time between events that list compressed files, so a
+// project with thousands of files sends a few batches a second rather than an event per file.
+const uploadProgressInterval = 100 * time.Millisecond
+
 type UploadProgressEvent struct {
 	// UploadID is the ID the frontend gave UploadSupportData, so it can ignore events
 	// from an earlier upload that is still finishing.
-	UploadID string `json:"uploadId"`
-	Phase    string `json:"phase"`
-	FileName string `json:"fileName,omitempty"`
+	UploadID  string   `json:"uploadId"`
+	Phase     string   `json:"phase"`
+	FileNames []string `json:"fileNames,omitempty"`
 }
 
 // UploadAccessError's message is a code the frontend can localize. Err is the detail, for logs only.
@@ -264,12 +268,12 @@ func (s *UploadService) uploadSupportData(ctx context.Context, uploadID, folder 
 	defer zipFile.Close()
 
 	sendProgress(UploadProgressEvent{Phase: uploadPhaseCompressing})
-	if err := writeSupportZip(uploadCtx, zipFile, folder, files, func(fileName string) {
-		sendProgress(UploadProgressEvent{
-			Phase:    uploadPhaseCompressing,
-			FileName: fileName,
-		})
-	}); err != nil {
+	fileBatch := progressBatcher{interval: uploadProgressInterval, send: func(fileNames []string) {
+		sendProgress(UploadProgressEvent{Phase: uploadPhaseCompressing, FileNames: fileNames})
+	}}
+	err = writeSupportZip(uploadCtx, zipFile, folder, files, fileBatch.add)
+	fileBatch.flush()
+	if err != nil {
 		return uploadContextError(uploadCtx, err)
 	}
 	if _, err := zipFile.Seek(0, io.SeekStart); err != nil {
@@ -294,6 +298,31 @@ func (s *UploadService) uploadSupportData(ctx context.Context, uploadID, folder 
 		return fmt.Errorf("support data was uploaded to S3, but could not mark the request complete: %w", err)
 	}
 	return nil
+}
+
+// progressBatcher collects file names and sends them at most once per interval.
+type progressBatcher struct {
+	interval time.Duration
+	send     func([]string)
+	pending  []string
+	lastSent time.Time
+}
+
+func (b *progressBatcher) add(fileName string) {
+	b.pending = append(b.pending, fileName)
+	if time.Since(b.lastSent) >= b.interval {
+		b.flush()
+	}
+}
+
+// flush sends any file names not yet sent.
+func (b *progressBatcher) flush() {
+	if len(b.pending) == 0 {
+		return
+	}
+	b.send(b.pending)
+	b.pending = nil
+	b.lastSent = time.Now()
 }
 
 func uploadContextError(ctx context.Context, err error) error {
