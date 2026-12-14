@@ -452,19 +452,20 @@ func findProjectFiles(ctx context.Context, folder string, items []string) (strin
 }
 
 // writeSupportZip writes the files, given relative to folder, into a zip archive on w.
-func writeSupportZip(ctx context.Context, w io.Writer, folder string, files []string, onFileAdding func(string)) error {
+// onFileAdded is called with each file's slash-separated name once it is in the archive.
+func writeSupportZip(ctx context.Context, w io.Writer, folder string, files []string, onFileAdded func(string)) error {
 	zw := zip.NewWriter(w)
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
 			_ = zw.Close()
 			return err
 		}
-		if onFileAdding != nil {
-			onFileAdding(filepath.ToSlash(rel))
-		}
 		if err := addZipFile(ctx, zw, filepath.Join(folder, filepath.FromSlash(rel)), rel); err != nil {
 			zw.Close()
 			return err
+		}
+		if onFileAdded != nil {
+			onFileAdded(filepath.ToSlash(rel))
 		}
 	}
 	if err := ctx.Err(); err != nil {

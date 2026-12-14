@@ -601,6 +601,32 @@ func TestUploadSupportDataRefusesConcurrentUpload(t *testing.T) {
 	progressMu.Unlock()
 }
 
+func TestWriteSupportZipReportsOnlyAddedFiles(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files without read permission")
+	}
+	folder := writeProject(t, map[string]string{
+		"Demo.appDef":                "{}",
+		"Demo_data/images/cover.png": "image",
+	})
+	unreadable := filepath.Join(folder, "Demo_data", "images", "cover.png")
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	var added []string
+	err := writeSupportZip(context.Background(), io.Discard, folder,
+		[]string{"Demo.appDef", filepath.FromSlash("Demo_data/images/cover.png")},
+		func(name string) { added = append(added, name) })
+	if err == nil {
+		t.Fatal("expected an error for an unreadable file")
+	}
+	if want := []string{"Demo.appDef"}; !reflect.DeepEqual(added, want) {
+		t.Errorf("reported files = %v, want %v", added, want)
+	}
+}
+
 func TestProgressBatcherSendsBatches(t *testing.T) {
 	var batches [][]string
 	b := progressBatcher{interval: time.Hour, send: func(names []string) {
